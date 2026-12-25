@@ -58,7 +58,7 @@ def eval(args, net, train_loader, test_loader, textio):
 
 
 def train(args, net, train_loader, val_loader, textio):
-    opt = optim.Adam(net.parameters(), lr=args.lr, weight_decay=1e-10)
+    opt = optim.AdamW(net.parameters(), lr=args.lr, weight_decay=0.05)
     scheduler = StepLR(opt, args.decay_epochs, gamma=args.decay_rate)
 
     best_val_loss = np.inf
@@ -69,9 +69,6 @@ def train(args, net, train_loader, val_loader, textio):
         'Loss': [], 'SceneFlowLoss': [], 'SegLoss': [], 'TrackingLoss': []}
 
     for epoch in range(args.epochs):
-        train_loader = DataLoader(TrackingDataVOD(args, args.dataset_path), num_workers=args.num_workers,
-                                  batch_size=args.batch_size, shuffle=False, drop_last=True, pin_memory=True)
-
         textio.cprint('==epoch: %d, learning rate: %f==' % (epoch, opt.param_groups[0]['lr']))
         total_loss, loss_items = train_one_epoch(args, net, train_loader, opt, 'train', epoch)
         train_loss_ls[epoch] = total_loss
@@ -127,13 +124,10 @@ def main(config_path: str):
 
     # init dataset and dataloader
     if args.dataset == 'vod':
-        if args.eval:
-            test_loader = DataLoader(TrackingDataVOD(args, args.dataset_path), num_workers=args.num_workers,
-                                     batch_size=args.batch_size, shuffle=False, drop_last=True)
-
         # TODO: write into config file
         train_loader = DataLoader(TrackingDataVOD(args, args.dataset_path), num_workers=args.num_workers,
-                                  batch_size=args.batch_size, shuffle=False, drop_last=True)
+                                  batch_size=args.batch_size, shuffle=not args.eval, drop_last=True)
+        test_loader = train_loader
     else:
         raise ValueError('Dataset not supported')
 

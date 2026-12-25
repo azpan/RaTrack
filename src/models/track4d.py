@@ -3,6 +3,7 @@ from collections import defaultdict
 from utils.model_utils import *
 from utils import *
 from sklearn.cluster import DBSCAN
+from scipy.optimize import linear_sum_assignment
 # from cuml import DBSCAN as cumlDBSCAN
 # import cupy as cp
 import time
@@ -15,232 +16,184 @@ class Track4D(nn.Module):
     def __init__(self, args):
         super(Track4D, self).__init__()
 
-        self.rigid_thres = args.rigid_thres
-        self.rigid_pcs = 0.25
-        self.npoints = args.num_points
+        self.cls_thres = args.cls_thres
+        self.cluster_radius = args.cluster_radius
+        self.flow_thres = args.flow_thres
+        self.min_obj_points = args.min_obj_points
+        self.max_age = args.max_age
 
-        # multi-scale set feature abstraction
-        last_dim = [128]
-        num_sas = 2
-        self.pn_head = PNHead(args.npoints, 5)
+        # local feature extraction
+        fe_dim = 128
+        self.fe_layer = PointLocalFeature(12, in_channel=9, out_channel=fe_dim)
 
-        # feature correlation layer (cost volumn)
-        fc_inch = num_sas * last_dim[-1]
-        fc_mlps = [fc_inch, fc_inch, fc_inch]
+        # feature correlation layer (previous frame)
+        self.fc_layer = FeatureCorrelator(12, in_channel=fe_dim)
 
-        self.fc_layer = FeatureCorrelator(16, in_channel=fc_inch * 2 + 3, mlp=fc_mlps)
+        # flow decoder layer (output scene flow, motion seg and object centre)
+        self.fd_layer = FlowDecoder(fc_inch=fe_dim)
 
-        # flow decoder layer (output coarse scene flow)
-        self.fd_layer = FlowDecoder(fc_inch=fc_inch, args=args)
+        self.dbscan = DBSCAN(eps=1.0, min_samples=1, metric='precomputed')
+        self.affinity = Affinity(fe_dim)
 
-        self.dbscan = DBSCAN(eps=1.5, min_samples=args.min_obj_points)
-        # self.dbscan = cumlDBSCAN(eps=1.5, min_samples=args.min_obj_points)
-        self.affinity = Affinity(141)
-        self.sig = nn.Sigmoid()
-
-        bin_score = torch.nn.Parameter(torch.tensor(1.))
-        self.register_parameter('bin_score', bin_score)
-
-        self.preset_aff_mat_size = 20
         self.max_id = 0
-        self.relu = nn.ReLU()
 
-    # TODO: gt_cls, objs_idx are temporary
-    def forward(self, pc1, pc2, feature1, feature2, h, objects_prev):
-        output, h, cls, cor_features, pc1_features, pc2_features, prop_features = self.backbone(pc1, pc2, feature1,
-                                                                                                feature2, h)
+        self.dt = 0.1
+        self.kf_F = np.eye(4)
+        self.kf_F[0, 2] = self.kf_F[1, 3] = self.dt
+        self.kf_Q = np.diag([0.15, 0.15, 0.6, 0.6]) ** 2
+        self.kf_R = np.diag([0.6, 0.6, 1.5, 1.5, 0.4]) ** 2
+
+    def forward(self, pc1, pc2, feature1, feature2, mask1, mask2, objects_prev=None):
+        output, cls, offset, size, emb = self.backbone(pc1, pc2, feature1, feature2, mask1, mask2)
 
         pc1_warp = pc1 + output
-        pc1_features_warp = torch.cat((pc1_warp, pc1, output, feature1, prop_features), dim=1)
 
-        mov_mask = (cls > 0.5).squeeze(0)
-        pc1_features_select = pc1_features_warp[:, :, mov_mask]
-        objects_curr = self.clustering(pc1_features_select)
-
-        timeout_obj_curr = dict()
         objects = dict()
+        aff_mat, confs = None, []
+        if objects_prev is not None:
+            pc1_features_warp = torch.cat((pc1_warp, pc1, output, feature1, pc1 + offset, cls.unsqueeze(1), emb), dim=1)
 
-        aff_list, aff_mat, indices1, confs = self.association_module(objects, objects_curr, objects_prev)
+            mov_mask = (cls > self.cls_thres).squeeze(0) & mask1.squeeze(0)
+            pc1_features_select = pc1_features_warp[:, :, mov_mask]
+            objects_curr = self.clustering(pc1_features_select)
 
-        return h, pc1_warp, cls, aff_list, aff_mat, indices1, confs, objects, timeout_obj_curr, objects_curr
+            aff_mat, confs = self.association_module(objects, objects_curr, objects_prev)
 
-    def backbone(self, pc1, pc2, feature1, feature2, h):
+        return pc1_warp, cls, offset, size, emb, aff_mat, confs, objects
+
+    def backbone(self, pc1, pc2, feature1, feature2, mask1, mask2):
 
         """
         pc1: B 3 N
         pc2: B 3 N
-        feature1: B 3 N
-        feature2: B 3 N
+        feature1: B 2 N
+        feature2: B 2 N
 
         """
+        pc1 = pc1.permute(0, 2, 1)
+        pc2 = pc2.permute(0, 2, 1)
+        feature1 = feature1.permute(0, 2, 1)
+        feature2 = feature2.permute(0, 2, 1)
 
-        feature1, pc1, pc1_features, pc2, pc2_features, xyz1_new, xyz2_new = self.feature_extraction_head(feature1,
-                                                                                                          feature2, pc1,
-                                                                                                          pc2)
+        pc1_features, pc2_features = self.feature_extraction_head(feature1, feature2, pc1, pc2, mask1, mask2)
 
-        cor_features, h, output, cls, pc1_features, pc2_features, prop_features = self.flow_head(feature1, h, pc1,
-                                                                                                 pc1_features, pc2,
-                                                                                                 pc2_features, xyz1_new,
-                                                                                                 xyz2_new)
+        output, cls, offset, size, emb = self.flow_head(feature1, feature2, pc1, pc1_features, pc2, pc2_features,
+                                                        mask1, mask2)
 
-        return output, h, cls, cor_features, pc1_features, pc2_features, prop_features
+        return output.permute(0, 2, 1), cls, offset.permute(0, 2, 1), size, emb.permute(0, 2, 1)
 
-    def flow_head(self, feature1, h, pc1, pc1_features, pc2, pc2_features, xyz1_new, xyz2_new):
-        gfeat_1 = torch.max(pc1_features, -1)[0].unsqueeze(2).expand(pc1_features.size()[0], pc1_features.size()[1],
-                                                                     pc1.size()[2])
-        gfeat_2 = torch.max(pc2_features, -1)[0].unsqueeze(2).expand(pc2_features.size()[0], pc2_features.size()[1],
-                                                                     pc2.size()[2])
-        # concat local and global features
-        pc1_features = torch.cat((pc1_features, gfeat_1), dim=1)
-        pc2_features = torch.cat((pc2_features, gfeat_2), dim=1)
+    def flow_head(self, feature1, feature2, pc1, pc1_features, pc2, pc2_features, mask1, mask2):
         # associate data from two sets
-        cor_features = self.fc_layer(pc1, pc2, pc1_features, pc2_features)
+        cor_features = self.fc_layer(pc1, pc2, feature1, feature2, pc1_features, pc2_features, mask1, mask2)
         # decoding scene flow from embeddings
-        output, h, prop_features, cls = self.fd_layer(pc1, feature1, pc1_features, cor_features, h)
-        return cor_features, h, output, cls, pc1_features, pc2_features, prop_features
+        output, cls, offset, size = self.fd_layer(pc1, feature1, cor_features)
+        emb = self.affinity.embed(cor_features)
+        return output, cls, offset, size, emb
 
-    def feature_extraction_head(self, feature1, feature2, pc1, pc2):
-        # extract multi-scale local features for each point
-        xyz1_new, pc1_features = self.pn_head(pc1.permute(0, 2, 1).contiguous(), feature1)
-        xyz2_new, pc2_features = self.pn_head(pc2.permute(0, 2, 1).contiguous(), feature2)
-        return feature1, pc1, pc1_features, pc2, pc2_features, xyz1_new, xyz2_new
+    def feature_extraction_head(self, feature1, feature2, pc1, pc2, mask1, mask2):
+        # extract local features for each point
+        pc1_features = self.fe_layer(pc1, feature1, mask1)
+        pc2_features = self.fe_layer(pc2, feature2, mask2)
+        return pc1_features, pc2_features
 
     def clustering(self, pc1_features):
-        objects = defaultdict(list)
+        objects_curr = []
 
-        f_detached = torch.cat((pc1_features[0, 3:9, :], pc1_features[0, 10:12, :]), dim=0).detach().cpu().numpy().T
-        # f_detached = torch.cat((pc1_features[0, 3:9, :], pc1_features[0, 10:12, :]), dim=0).detach().T
+        f_detached = torch.cat((pc1_features[0, 3:5, :], pc1_features[0, 6:8, :]), dim=0).detach().cpu().numpy().T
         if f_detached.shape[0] == 0:
             return []
-        cluster_labels = self.dbscan.fit_predict(f_detached)
-        # cluster_labels = cp.asnumpy(cluster_labels)
+        dist = np.linalg.norm(f_detached[:, None, :2] - f_detached[None, :, :2], axis=-1) / self.cluster_radius
+        dist_flow = np.linalg.norm(f_detached[:, None, 2:] - f_detached[None, :, 2:], axis=-1) / self.flow_thres
+        cluster_labels = self.dbscan.fit_predict(np.maximum(dist, dist_flow))
 
-        for i in range(pc1_features.size(2)):
-            if cluster_labels[i] != -1:
-                objects[cluster_labels[i]].append(pc1_features[:, :, i].unsqueeze(2))
-
-        objects_curr = []
-        for key, obj in objects.items():
-            objects_curr.append(torch.cat(obj, dim=2).cuda())
+        for i in range(cluster_labels.max() + 1):
+            if (cluster_labels == i).sum() >= self.min_obj_points:
+                objects_curr.append(pc1_features[:, :, torch.from_numpy(cluster_labels == i).cuda()])
 
         return objects_curr
 
-    def affinity_l(self, net, obj, objs_prev):
-        l_aff = []
-        for key_prev, obj_prev in objs_prev.items():
-            aff = net(obj, obj_prev)
-            l_aff.append(aff)
-        return torch.tensor(l_aff)
-
     def association_module(self, objects, objects_curr, objects_prev):
-        aff_list, aff_mat, m, n = self.affinity_module(objects_curr, objects_prev)
-        indices0 = None
-        indices1 = None
+        aff_mat, m, n = self.affinity_module(objects_curr, objects_prev)
+        ids = list(objects_prev.keys())
         confs = []
-        if aff_mat.size(1) > 0 and aff_mat.size(0) > 0:
-            try:
-                indices1 = self.sinkhorn_module(aff_mat, indices1)
-                # Associate with previous frame
-                for i in range(n):
-                    conf = aff_mat[0, indices1[0, i], i]
-                    if indices1[0, i] == -1 or indices1[0, i] >= m or conf < 0.01:
-                        objects[self.max_id] = objects_curr[i]
-                        self.max_id += 1
-                        confs.append(0)
-                    else:
-                        idx = list(objects_prev.keys())[indices1[0, i]]
-                        objects[idx] = objects_curr[i]
-                        confs.append(conf)
-            except:
-                for obj in objects_curr:
-                    objects[self.max_id] = obj
-                    self.max_id += 1
-                    confs.append(0)
-        else:
-            for obj in objects_curr:
-                objects[self.max_id] = obj
-                self.max_id += 1
-                confs.append(0)
-        return aff_list, aff_mat, indices1, confs
 
-    def sinkhorn_module(self, aff_mat_tensor, indices1):
-        scores = log_optimal_transport(aff_mat_tensor, torch.tensor(0.9).cuda(), 500)
-        max0, max1 = scores[:, :-1, :-1].max(2), scores[:, :-1, :-1].max(1)
-        indices0, indices1 = max0.indices, max1.indices
-        mutual0 = arange_like(indices0, 1)[None] == indices1.gather(1, indices0)
-        mutual1 = arange_like(indices1, 1)[None] == indices0.gather(1, indices1)
-        zero = scores.new_tensor(0)
-        mscores0 = torch.where(mutual0, max0.values.exp(), zero)
-        mscores1 = torch.where(mutual1, mscores0.gather(1, indices1), zero)
-        # matching threshold
-        valid0 = mutual0 & (mscores0 > 0)
-        valid1 = mutual1 & valid0.gather(1, indices1)
-        indices0 = torch.where(valid0, indices0, indices0.new_tensor(-1))
-        indices1 = torch.where(valid1, indices1, indices1.new_tensor(-1))
-        return indices1
+        dets = []
+        for obj in objects_curr:
+            o = obj[0].detach().cpu().numpy()
+            los = o[3:5].mean(1) / max(np.linalg.norm(o[3:5].mean(1)), 1e-6)
+            dets.append((np.concatenate((o[11:13].mean(1), o[6:8].mean(1) / self.dt, [np.median(o[10])])), los))
+
+        for idx in ids:
+            trk = objects_prev[idx]
+            trk['x'] = self.kf_F @ trk['x']
+            trk['P'] = self.kf_F @ trk['P'] @ self.kf_F.T + self.kf_Q
+
+        matches = dict()
+        if m > 0 and n > 0:
+            trk_x = np.stack([objects_prev[idx]['x'] for idx in ids])
+            trk_miss = np.array([objects_prev[idx]['miss'] for idx in ids])
+            det_z = np.stack([z for z, los in dets])
+            det_los = np.stack([los for z, los in dets])
+            dist = np.linalg.norm(trk_x[:, None, :2] - det_z[None, :, :2], axis=-1)
+            dist_vr = np.abs(trk_x[:, 2:] @ det_los.T - det_z[None, :, 4])
+            gate = 1.5 + 0.1 * np.linalg.norm(trk_x[:, 2:], axis=1) + 0.25 * trk_miss
+            cost = dist + 0.5 * dist_vr - aff_mat.detach().cpu().numpy()
+            cost[(dist > gate[:, None]) | (dist_vr > 2.5)] = 1e6
+            rows, cols = linear_sum_assignment(cost)
+            for r, c in zip(rows, cols):
+                if cost[r, c] < 1e6:
+                    matches[c] = ids[r]
+
+        for idx in ids:
+            if idx not in matches.values():
+                objects_prev[idx]['miss'] += 1
+                if objects_prev[idx]['miss'] > self.max_age:
+                    objects_prev.pop(idx)
+
+        for i in range(n):
+            z, los = dets[i]
+            emb = objects_curr[i][0, 15:].mean(1).detach()
+            if i in matches:
+                # Associate with previous frames
+                trk = objects_prev[matches[i]]
+                H = np.concatenate((np.eye(4), [[0, 0, los[0], los[1]]]), axis=0)
+                K = trk['P'] @ H.T @ np.linalg.inv(H @ trk['P'] @ H.T + self.kf_R)
+                trk['x'] = trk['x'] + K @ (z - H @ trk['x'])
+                trk['P'] = (np.eye(4) - K @ H) @ trk['P']
+                trk['emb'] = 0.7 * trk['emb'] + 0.3 * emb
+                trk['miss'] = 0
+                objects[matches[i]] = objects_curr[i]
+            else:
+                objects_prev[self.max_id] = {'x': z[:4], 'P': self.kf_R[:4, :4].copy(), 'emb': emb, 'miss': 0}
+                objects[self.max_id] = objects_curr[i]
+                self.max_id += 1
+            confs.append(objects_curr[i][0, 14].mean())
+        return aff_mat, confs
 
     def affinity_module(self, objects_curr, objects_prev):
         # Construct M(old) * N(new) affinity matrix
-        aff_mat = []
-        aff_list = []
         m = len(objects_prev.keys())
         n = len(objects_curr)
-        objects_curr_p = list()
-        objects_prev_p = list()
-        for i in range(m):
-            row = []
-            # for o2 in objects_curr:
-            for j in range(n):
-                if i >= m or j >= n:
-                    objects_prev_p.append(torch.zeros(1, 1, 128 + 3 + 128 + 3 + 3, requires_grad=True).cuda())
-                    objects_curr_p.append(torch.zeros(1, 1, 128 + 3 + 128 + 3 + 3, requires_grad=True).cuda())
-                    continue
-                o1_key = list(objects_prev.keys())[i]
-                o2 = objects_curr[j]
-                obj_feat1 = torch.max(o2[:, 11:(11 + 128), :], dim=2)[0].unsqueeze(1)
-                obj_feat2 = torch.max(objects_prev[o1_key][:, 11:(11 + 256), :], dim=2)[0].unsqueeze(1)
-                obj_flow1 = torch.mean(o2[:, 6:9, :], dim=2).unsqueeze(1)
-                obj_flow2 = torch.mean(objects_prev[o1_key][:, 6:9, :], dim=2).unsqueeze(1)
-
-                obj_pos1 = obj_centre(o2[:, 3:6, :]).unsqueeze(1)
-                obj_pos2 = obj_centre(objects_prev[o1_key][:, 3:6, :]).unsqueeze(1)
-                obj_rrv1 = torch.mean(o2[:, 9:11, :], dim=2).unsqueeze(1)
-                obj_rrv2 = torch.mean(objects_prev[o1_key][:, 9:11, :], dim=2).unsqueeze(1)
-                obj_rrv_var1 = torch.var(o2[:, 9:11, :], dim=2, unbiased=False).unsqueeze(1)
-                obj_rrv_var2 = torch.var(objects_prev[o1_key][:, 9:11, :], dim=2, unbiased=False).unsqueeze(1)
-                obj_var1 = torch.var(o2[:, 3:6, :], dim=2, unbiased=False).unsqueeze(1)
-                obj_var2 = torch.var(objects_prev[o1_key][:, 3:6, :], dim=2, unbiased=False).unsqueeze(1)
-                obj_curr = torch.cat((obj_pos1, obj_var1, obj_feat1, obj_flow1, obj_rrv1, obj_rrv_var1), dim=2)
-                obj_prev = torch.cat((obj_pos2, obj_var2, obj_feat2, obj_flow2, obj_rrv2, obj_rrv_var2), dim=2)
-                aff = self.affinity(obj_curr, obj_prev)
-                row.append(aff)
-                aff_list.append(aff.squeeze(0))
-            aff_mat.append(row)
-        aff_mat_tensor = torch.tensor(aff_mat).unsqueeze(0).cuda()
+        aff_mat = torch.zeros(m, n).cuda()
         if m != 0 and n != 0:
-            aff_list = torch.cat(aff_list, dim=0)
-            aff_mat_tensor = torch.reshape(aff_list, (m, n)).unsqueeze(0)
-        return aff_list, aff_mat_tensor, m, n
+            obj_prev = torch.stack([obj['emb'] for obj in objects_prev.values()])
+            obj_curr = torch.stack([obj_centre(obj[:, 15:, :])[0] for obj in objects_curr])
+            aff_mat = self.affinity(obj_curr, obj_prev)
+        return aff_mat, m, n
 
 
 class Affinity(nn.Module):
-    def __init__(self, emb_dims=137):
+    def __init__(self, in_channel, emb_dims=24):
         super(Affinity, self).__init__()
         self.emb_dims = emb_dims
 
-        self.affinity = nn.Sequential(nn.Linear(emb_dims, emb_dims * 4),
-                                      nn.ReLU(),
-                                      nn.Linear(emb_dims * 4, emb_dims * 2),
-                                      nn.ReLU(),
-                                      nn.Linear(emb_dims * 2, emb_dims // 2),
-                                      nn.ReLU(),
-                                      nn.Linear(emb_dims // 2, emb_dims // 4),
-                                      nn.ReLU(),
-                                      nn.Linear(emb_dims // 4, 1),
-                                      nn.Sigmoid())
+        self.affinity = nn.Linear(in_channel, emb_dims)
+
+    def embed(self, feat):
+        return F.normalize(self.affinity(feat), dim=-1)
 
     def forward(self, *input):
         src_embedding = input[0]
         tgt_embedding = input[1]
-        affinity = self.affinity((src_embedding - tgt_embedding)[0])
+        affinity = F.normalize(tgt_embedding, dim=-1) @ F.normalize(src_embedding, dim=-1).T
         return affinity

@@ -3,13 +3,14 @@ model: track4d_radar
 
 ## training
 num_points: 256
-batch_size: 1
+batch_size: 6
 val_batch_size: 1
-epochs: 8
-lr: 0.001
+epochs: 24
+lr: 0.0015
 decay_epochs: 1
-decay_rate: 0.97
-pretrain_epochs: 2
+decay_rate: 0.85
+pretrain_epochs: 0
+num_frames: 4
 
 ## device
 cuda_device: '0'
@@ -22,7 +23,7 @@ eval: False
 dataset: vod
 dataset_path: ENTRE YOUR DATASET PATH HERE
 aug: True
-npoints: 512
+npoints: 1024
 start_seq: 0
 end_seq: 16
 
@@ -30,7 +31,11 @@ end_seq: 16
 ## method parameter
 rigid_thres: 0.15
 pointrcnn: False
-min_obj_points: 2
+min_obj_points: 5
+cls_thres: 0.9
+cluster_radius: 2.0
+flow_thres: 0.15
+max_age: 20
 
 
 ## checkpoint

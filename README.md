@@ -30,6 +30,7 @@
 | ***Figure 1. Overall network pipeline of RaTrack**. Given each 4D radar point cloud from the stream, we first apply a **backbone network** to encode intra- and inter-frame radar point cloud features. With the extracted features, our point-wise **motion estimation module** infers point-level scene flow as an explicit complement to augment the latent features of radar point clouds. Our advocated idea of class-agnostic detection without bounding boxes is introduced in the **object detection module** in which moving points are first identified and then used to detect moving objects via clustering. Finally, our **data association module** computes the affinity matrix with a learnable distance metric and then optimises the bipartite matching problem. The entire network is end-to-end trainable with a multi-task loss that incorporates three supervised subtasks: motion segmentation, scene flow estimation, and affinity matrix computation.* |
 
 ## 🔥 News
+ - [2026-12-25] 2026 hot fix. Please check [Evaluation](#-evaluation).
  - [2024-08-30] Some improvements are on the way, please see our note in the Github issue.
  - [2024-03-22] We are working on integrating AB3DMOT evaluation scripts into the evaluation run. Stay tuned!
  - [2024-03-13] Our paper demo video can be seen here 👉 [video](https://youtu.be/IxfyCWyNhfw).
@@ -168,6 +169,12 @@ The evaluation results of the provided trained RaTrack model are following:
 |-----------|--------|-------|-------|------|------|------|------|
 | RaTrack   | 74.16  | 31.50 | 60.17 | 67.27| 77.83| 42.65| 14.71|
 | RaTrack (Improved)| 80.33| 34.58 | 59.37 | 62.80| 77.07| 54.41| 13.24|
+
+**2026 hot fix (updated evaluation)**
+
+| Method    | HOTA  | SAMOTA | AMOTA | AMOTP | MOTA | MODA | MT   | ML   |
+|-----------|-------|--------|-------|-------|------|------|------|------|
+| RaTrack (2026 hot fix)| 81.42 | 90.77 | 44.23 | 89.85 | 82.35| 83.77| 70.18| 10.53|
 
 ## 💬 Q&A
 

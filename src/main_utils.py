@@ -3,24 +3,15 @@ import random
 from matplotlib import pyplot as plt
 from tqdm import tqdm
 
-from models.utils.track4d_utils import filter_moving_boxes_det, get_bbx_param, \
-    get_gt_flow_new, obj_centre, filter_object_points, map_gt_objects
+from models.utils.track4d_utils import obj_centre
 
 from losses import *
-from models.track4d import Affinity
-from vod.configuration.file_locations import VodTrackLocations
-from vod.frame.data_loader import FrameDataLoader
-from vod.frame.transformations import FrameTransformMatrix
 
 def train_one_epoch(args, net, train_loader, opt, mode, ep):
     if mode == 'train':
         net.train()
-        aff_net = Affinity().cuda()
-        aff_net.train()
     elif mode == 'val':
         net.eval()
-        aff_net = Affinity().cuda()
-        aff_net.eval()
 
     num_examples, total_loss, loss_items, trk_met, seg_met, flow_met = epoch(args, net, train_loader, opt=opt,
                                                                              mode=mode, ep_num=ep)
@@ -55,8 +46,6 @@ def epoch(args, net, train_loader, ep_num=None, opt=None, mode='train'):
         raise NotImplementedError
 
     objects_prev = dict()
-    mappings_prev = dict()
-    h = None
 
     trk_met = dict()
     seg_met = dict()
@@ -65,102 +54,59 @@ def epoch(args, net, train_loader, ep_num=None, opt=None, mode='train'):
     pbar = tqdm(enumerate(train_loader), total=len(train_loader))
     for i, data in pbar:
         if args.model == 'track4d_radar':
-            pc1, pc2, ft1, ft2, pc1_compensated, index, seq, ego_motion, pc_last_lidar, pc0_lidar, pc1_lidar, is_new_seq = data
+            pc1, pc2, ft1, ft2, mask1, mask2, gt, index, seq, is_new_seq = data
 
-            if is_new_seq:
+            if is_new_seq[0]:
                 objects_prev = dict()
-                lives_obj_prev = dict()
-                mappings_prev = dict()
-                h = None
 
-            pc1 = pc1.permute(0, 2, 1)[:, :3, :].cuda()
-            pc2 = pc2.permute(0, 2, 1)[:, :3, :].cuda()
-            ft1 = ft1.permute(0, 2, 1)[:, 0:2, :].cuda()
-            ft2 = ft2.permute(0, 2, 1)[:, 0:2, :].cuda()
-            pc1_compensated = pc1_compensated.permute(0, 2, 1)[:, :3, :].cuda()
-            index = int(index)
+            num_pts = int(torch.nonzero((mask1 | mask2).flatten(0, 1).any(0))[-1]) + 1
+            pc1 = pc1.flatten(0, 1)[:, :num_pts].permute(0, 2, 1)[:, :3, :].cuda()
+            pc2 = pc2.flatten(0, 1)[:, :num_pts].permute(0, 2, 1)[:, :3, :].cuda()
+            ft1 = ft1.flatten(0, 1)[:, :num_pts].permute(0, 2, 1)[:, 0:2, :].cuda()
+            ft2 = ft2.flatten(0, 1)[:, :num_pts].permute(0, 2, 1)[:, 0:2, :].cuda()
+            mask1 = mask1.flatten(0, 1)[:, :num_pts].cuda()
+            mask2 = mask2.flatten(0, 1)[:, :num_pts].cuda()
+            gt = gt.flatten(0, 1)[:, :num_pts].permute(0, 2, 1).cuda()
+            index = int(index[0, 0])
 
-            kitti_locations = VodTrackLocations(root_dir=args.dataset_path,
-                                                output_dir=args.dataset_path,
-                                                frame_set_path="",
-                                                pred_dir="",
-                                                )
-
-            frame_data_0 = FrameDataLoader(kitti_locations=kitti_locations,
-                                           frame_number=str(index + 1).zfill(5))
-            frame_data_1 = FrameDataLoader(kitti_locations=kitti_locations,
-                                           frame_number=str(index).zfill(5))
-
-            try:
-                import dataset_classes.track_vod_3d as vod_data
-                labels1 = vod_data.load_labels(frame_data_0.raw_tracking_labels, index + 1)
-                labels2 = vod_data.load_labels(frame_data_1.raw_tracking_labels, index)
-
-                transforms1 = FrameTransformMatrix(frame_data_0)
-                transforms2 = FrameTransformMatrix(frame_data_1)
-
-                lbl1 = labels1.data[index + 1]
-                lbl2 = labels2.data[index]
-
-                lbl1_mov = filter_moving_boxes_det(frame_data_0.raw_detection_labels, lbl1)
-                lbl2_mov = filter_moving_boxes_det(frame_data_1.raw_detection_labels, lbl2)
-            except:
-                continue
-
-            lbl1 = lbl1_mov
-            lbl2 = lbl2_mov
+            gt_cls1 = gt[:, 0, :]
+            cls_obj_id1 = gt[:, 1, :].long()
+            gt_flow = pc1 + gt[:, 2:5, :]
+            objs_centre1 = gt[:, 5:8, :]
+            objs_size1 = gt[:, 8, :]
 
             batch_size = pc1.size(0)
             num_examples += batch_size
 
         if args.model == 'track4d_radar':
-            gt_mov_pts1, gt_cls1, gt_objs1, objs_idx1, objs_centre1, cls_obj_id1, boxes1, objs_combined1, objs_idx_combined1, objs_centre_combined1 = filter_object_points(
-                args, lbl1, pc1, transforms1)
-            gt_mov_pts2, gt_cls2, gt_objs2, objs_idx2, objs_centre2, cls_obj_id2, boxes2, objs_combined2, objs_idx_combined2, objs_centre_combined2 = filter_object_points(
-                args, lbl2, pc2, transforms2)
+            pc1_wrap, cls, offset, size, emb, aff_mat, confs, objects = net(pc1, pc2, ft1, ft2, mask1, mask2,
+                                                                          objects_prev if mode == 'eval' else None)
 
-            gt_flow = get_gt_flow_new(objs_centre1, objs_centre2, gt_cls1, cls_obj_id1, cls_obj_id2, pc1,
-                                      pc1_compensated, boxes1, boxes2)
-            gt_objs1 = objs_combined1
-            objs_idx1 = objs_idx_combined1
-            objs_centre1 = objs_centre_combined1
-            h, pc1_wrap, cls, aff_list, aff_mat, assig, confs, objects, timeout_obj_curr, objects_curr = net(pc1, pc2,
-                                                                                                             ft1, ft2,
-                                                                                                             h,
-                                                                                                             objects_prev)
+            cls_mask = torch.where(cls > 0.50, 1, 0)
+            labelled = gt_cls1 >= 0
 
-            cls_mask = torch.where(cls.squeeze(0).squeeze(0) > 0.50, 1, 0)
-
-            mappings_curr, mappings_inv = map_gt_objects(objs_centre1, gt_objs1, objects)
-
-            seg_met_f = eval_motion_seg(cls_mask.float(), gt_cls1.float())
+            seg_met_f = eval_motion_seg(cls_mask[labelled].float(), gt_cls1[labelled].float())
             for key in seg_met_f.keys():
                 if key not in seg_met:
                     seg_met[key] = 0
-                seg_met[key] += seg_met_f[key]
+                seg_met[key] += seg_met_f[key] * batch_size
 
-            flow_met_f = eval_scene_flow(pc1, pc1_wrap, gt_flow, cls)
+            flow_met_f = eval_scene_flow(pc1.permute(0, 2, 1)[labelled].T.unsqueeze(0),
+                                         pc1_wrap.permute(0, 2, 1)[labelled].T.unsqueeze(0),
+                                         gt_flow.permute(0, 2, 1)[labelled].T.unsqueeze(0),
+                                         1 - gt_cls1[labelled].unsqueeze(0))
             for key in flow_met_f.keys():
                 if key not in flow_met:
                     flow_met[key] = 0
-                flow_met[key] += flow_met_f[key]
+                flow_met[key] += flow_met_f[key] * batch_size
 
             pretrain = True if ep_num < args.pretrain_epochs else False
             # pretrain = True if ep_num // 2 == 0 else False
             # pretrain = True if ep_num // 1 == 0 else False
 
-            loss, items = track_4d_loss(objects_prev, objects, mappings_prev, mappings_curr, mappings_inv, lbl1, lbl2,
-                                        pc1,
-                                        pc2, pc1_wrap, cls, gt_flow, aff_list, gt_mov_pts1, gt_cls1, gt_objs1,
-                                        objs_idx1, objs_centre1,
-                                        pretrain=pretrain)
+            loss, items = track_4d_loss(pc1, pc1_wrap, cls, offset, size, emb, gt_flow, gt_cls1, cls_obj_id1,
+                                        objs_centre1, objs_size1, args.num_frames, pretrain=pretrain)
             pbar.set_postfix({key: value.item() for key, value in items.items()})
-            objects_prev = dict()
-            for key, obj in objects.items():
-                objects_prev[key] = obj.clone().detach()
-            mappings_prev = mappings_curr
-            if h != None:
-                h = h.detach()
 
             if mode == 'eval':
                 # export tracking results
@@ -176,81 +122,20 @@ def epoch(args, net, train_loader, ep_num=None, opt=None, mode='train'):
                     result_str += " -1"
                     result_str += " " + str(float(confs[idx]))
                     result_str += " " + str(obj_id)
-                    for i in range(obj.size(2)):
-                        result_str += " " + str(float(obj[0, 3, i]))
-                        result_str += " " + str(float(obj[0, 4, i]))
-                        result_str += " " + str(float(obj[0, 5, i]))
+                    for p in obj[0, 3:6].T.tolist():
+                        result_str += " " + str(p[0])
+                        result_str += " " + str(p[1])
+                        result_str += " " + str(p[2])
                     result_str += "\n"
                     file.writelines(result_str)
-
-                pc1 = pc1.cpu()
-                pc2 = pc2.cpu()
-                ft1 = ft1.cpu()
-                ft2 = ft2.cpu()
-                pc1_compensated = pc1_compensated.cpu()
-
-                mov_mask = (cls > 0.5).squeeze(0).cpu()
-                pc1_mov = pc1[:, :, mov_mask]
-
-                bbxs1 = []
-                cors1 = []
-                for idx, obj in lbl1.items():
-                    bbox = get_bbx_param([obj.h, obj.w, obj.l, obj.x, obj.y, obj.z, obj.ry], transforms1, 'radar')
-                    bbxs1.append(bbox)
-                    cor = np.asarray(bbox.get_box_points())
-                    cors1.append(cor)
-                bbxs2 = []
-                cors2 = []
-                cor_lbl2 = []
-                for idx, obj in lbl1_mov.items():
-                    bbox = get_bbx_param([obj.h, obj.w, obj.l, obj.x, obj.y, obj.z, obj.ry], transforms1, 'radar')
-                    bbxs2.append(bbox)
-                    cor = np.asarray(bbox.get_box_points())
-                    cors2.append(cor)
-                    cor_lbl2.append(obj)
-                fig = plt.figure()
-                ax = fig.add_subplot()
-                ax.scatter(pc1[:, 0], pc1[:, 1], s=5, c='grey', marker='.', edgecolors='none')
-                ax.scatter(pc1_mov[:, 0], pc1_mov[:, 1], s=5, c='black', marker='.', edgecolors='none')
-
-                cmap = get_cmap(len(objects))
-                for i in range(len(objects)):
-                    key = list(objects.keys())[i]
-                    ax.scatter(objects[key].detach().cpu().numpy()[:, 0 + 3],
-                               objects[key].detach().cpu().numpy()[:, 1 + 3], s=5, color=cmap(i), marker='.',
-                               edgecolors='none')
-                    centre = obj_centre(objects[key][:, :3, :])[0]
-                    ax.text(centre[0], centre[1], str(key), alpha=0.7, size=8)
-                # for i in range(len(cors1)):
-                #     ax.scatter(cors1[i][:, 0], cors1[i][:, 1], s=10, c='black', marker='.', edgecolors='none')
-                for cor in cors2:
-                    cor = cor[[True, True, True, False, False, False, False, True], :]
-                    x_values = [cor[0, 0], cor[1, 0]]
-                    y_values = [cor[0, 1], cor[1, 1]]
-                    plt.plot(x_values, y_values, 'bo-', linewidth=0.3, markersize=0)
-                    x_values = [cor[0, 0], cor[2, 0]]
-                    y_values = [cor[0, 1], cor[2, 1]]
-                    plt.plot(x_values, y_values, 'bo-', linewidth=0.3, markersize=0)
-                    x_values = [cor[1, 0], cor[3, 0]]
-                    y_values = [cor[1, 1], cor[3, 1]]
-                    plt.plot(x_values, y_values, 'bo-', linewidth=0.3, markersize=0)
-                    x_values = [cor[2, 0], cor[3, 0]]
-                    y_values = [cor[2, 1], cor[3, 1]]
-                    plt.plot(x_values, y_values, 'bo-', linewidth=0.3, markersize=0)
-                plt.xlim([-10, 50])
-                plt.ylim([30, -30])
-                plt.show()
-                plt.axis('off')
-                Path("./results_vis/").mkdir(parents=True, exist_ok=True)
-                plt.savefig("./results_vis/seq{}.png".format(str(index)), dpi=200)
-                plt.close()
+                file.close()
 
         if mode == 'train':
             opt.zero_grad()
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
             opt.step()
 
-        batch_size = 1
         total_loss += loss.item() * batch_size
 
         for l in loss_items:

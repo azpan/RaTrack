@@ -102,78 +102,102 @@ def map_gt_objects(gt_obj_centres, gt_objs1, objects):
     return mapping, mapping_inv
 
 
-def filter_object_points(args, labels, pc, transforms):
-    # pc = pc.permute(0, 2, 1)
-    boxes = dict()
-    boxes_centre = dict()
-    for key, label in labels.items():
-        box = Box3D(x=label.x,
-                    y=label.y,
-                    z=label.z,
-                    h=label.h,
-                    w=label.w,
-                    l=label.l,
-                    ry=label.ry)
-        boxes[label.id] = box
-        boxes[label.id] = get_bbx_param([label.h, label.w, label.l, label.x, label.y, label.z, label.ry], transforms, 'radar')
-        boxes_centre[label.id] = boxes[label.id].get_center()
-    cls = torch.full((pc.shape[2],), False).cuda()
-    pc_fil = []
-    objs = dict()
-    objs_idx = dict()
-    objs_centre = dict()
-    cls_obj_id = torch.full((pc.shape[2],), -1).cuda()
-    for obj_id, box in boxes.items():
-        pc_ = o3d.utility.Vector3dVector(pc[0].cpu().T)
-        in_box_idx = box.get_point_indices_within_bounding_box(pc_)
-        if len(in_box_idx) == 0:
-            continue
-        cls[in_box_idx] = True
-        cls_obj_id[in_box_idx] = obj_id
-        objs[obj_id] = torch.tensor(pc[:, :, in_box_idx]).cuda()
-        objs_centre[obj_id] = obj_centre(objs[obj_id])
-        objs_idx[obj_id] = torch.tensor(in_box_idx).cuda()
-        if len(pc_fil) == 0:
-            pc_fil = torch.tensor(pc[:, :, in_box_idx]).cuda()
-        else:
-            pc_fil = torch.cat((pc_fil,  torch.tensor(pc[:, :, in_box_idx]).cuda()), dim=2)
+def points_in_boxes(pc, centres, rots, extents, margin=0.0):
+    local = np.abs(np.einsum('mnk,mkj->mnj', pc[None, :, :] - centres[:, None, :], rots))
+    in_box = np.all(local <= extents[:, None, :] / 2 + margin, axis=-1)
+    dist = np.linalg.norm(np.maximum(local - extents[:, None, :] / 2, 0)[..., :2], axis=-1)
+    return in_box, dist
+
+
+def filter_object_points(labels, states, vels, pc, vr, transforms):
+    num_pts = pc.shape[0]
+    cls = np.zeros(num_pts, dtype=int)
+    cls_obj_id = np.full(num_pts, -1)
+    objs_vel = np.zeros((num_pts, 2))
+    objs_centre = np.zeros((num_pts, 3))
+    objs_size = np.zeros(num_pts)
+
+    pc_hom = np.hstack((pc, np.ones((num_pts, 1))))
+    pc_cam = homogeneous_transformation(pc_hom, transforms.t_camera_radar)
+    pc_lidar = homogeneous_transformation(pc_hom, transforms.t_lidar_radar)
+    proj = transforms.camera_projection_matrix
+    u = proj[0, 0] * pc_cam[:, 0] / np.maximum(pc_cam[:, 2], 1e-6) + proj[0, 2]
+    region = (pc_cam[:, 2] > 0.1) & (u >= 0) & (u < 1936) & (np.linalg.norm(pc_lidar[:, :2], axis=1) <= 50)
+
+    if len(labels) == 0 or num_pts == 0:
+        cls[~region] = -1
+        return cls, cls_obj_id, objs_vel, objs_centre, objs_size
+
+    ids = np.array(list(labels.keys()))
+    types = np.array([label.type for label in labels.values()])
+    boxes = [get_bbx_param([label.h, label.w, label.l, label.x, label.y, label.z, label.ry], transforms, 'radar')
+             for label in labels.values()]
+    centres = np.array([box[0] for box in boxes])
+    rots = np.array([box[1] for box in boxes])
+    extents = np.array([box[2] for box in boxes])
+    states = np.array([states[key] for key in ids])
+    vels = np.array([vels[key] for key in ids])
 
     # Combine riders and their bicycles
-    ids_to_pop = list()
-    for obj_id, centre1 in objs_centre.items():
-        if labels[obj_id].type == 'rider':
-            nearest_id = -1
-            best_dist = 9999999999999
-            for obj_id_search, centre2 in objs_centre.items():
-                if obj_id_search == obj_id:
-                    continue
-                dist = euc_distance(centre1, centre2)
-                if dist < best_dist:
-                    best_dist = dist
-                    nearest_id = obj_id_search
-            if nearest_id == -1:
-                continue
-            ids_to_pop.append(obj_id)
-            objs[nearest_id] = torch.cat((objs[obj_id], objs[nearest_id]), dim=2)
-            objs[nearest_id] = torch.unique(objs[nearest_id], dim=2)
+    host = np.arange(len(ids))
+    is_host = np.isin(types, ['Cyclist', 'bicycle', 'moped_scooter', 'motor', 'ride_other', 'ride_uncertain'])
+    for i in np.where(types == 'rider')[0]:
+        if not is_host.any():
+            continue
+        dist = np.linalg.norm(centres[is_host, :2] - centres[i, :2], axis=1)
+        if dist.min() > 1.0:
+            continue
+        nearest_id = np.where(is_host)[0][dist.argmin()]
+        host[i] = nearest_id
+        if states[i] == 1 or states[nearest_id] == 1:
+            states[nearest_id] = 1
+        elif states[i] == 0 and states[nearest_id] == 2:
+            states[nearest_id] = 0
+        if np.isnan(vels[nearest_id]).any():
+            vels[nearest_id] = vels[i]
+    vels = np.nan_to_num(vels)
 
-    # remove GT objects with less than 2 points
-    for idx, obj in objs.items():
-        if obj.size(2) < args.min_obj_points:
-            ids_to_pop.append(idx)
-    objs_combined = dict()
-    objs_idx_combined = dict()
-    objs_centre_combined = dict()
-    for obj_id, obj in objs.items():
-        if obj_id not in ids_to_pop:
-            objs_combined[obj_id] = objs[obj_id]
-            objs_idx_combined[obj_id] = objs_idx[obj_id]
-            objs_centre_combined[obj_id] = objs_centre[obj_id]
+    in_box, _ = points_in_boxes(pc, centres, rots, extents)
+    vol = np.where(in_box, np.prod(extents, axis=1)[:, None], np.inf)
+    obj = np.where(np.isfinite(vol.min(0)), host[vol.argmin(0)], -1)
+    in_obj = obj >= 0
+    pts_state = np.where(in_obj, states[obj], 0)
+    num = np.bincount(obj[in_obj], minlength=len(ids))
+    centroids = np.stack([np.bincount(obj[in_obj], weights=pc[in_obj, d], minlength=len(ids)) for d in range(3)], 1)
+    centroids = np.where(num[:, None] > 0, centroids / np.maximum(num, 1)[:, None], centres)
+    sizes = np.linalg.norm(extents[:, :2] / 2, axis=1)
 
-    if len(pc_fil) == 0:
-        pc_fil = None
+    objs_vel[pts_state == 1] = vels[obj[pts_state == 1]]
+    objs_centre[in_obj] = centroids[obj[in_obj]] - pc[in_obj]
+    objs_size[in_obj] = sizes[obj[in_obj]]
+    mov_obj_id = np.where(pts_state == 1, ids[obj], -1)
+    cls_obj_id = mov_obj_id.copy()
 
-    return pc_fil, torch.tensor(cls), objs, objs_idx, objs_centre, cls_obj_id, boxes, objs_combined, objs_idx_combined, objs_centre_combined
+    margin = np.array([0.4, 0.4, 2.0])
+    sel = np.where(states[host] == 1)[0]
+    if len(sel) > 0:
+        in_box, dist = points_in_boxes(pc, centres[sel], rots[sel], extents[sel], margin)
+        dist = np.where(in_box, dist, np.inf)
+        nearest_id = host[sel[dist.argmin(0)]]
+        los = pc[:, :2] / np.maximum(np.linalg.norm(pc[:, :2], axis=1, keepdims=True), 1e-6)
+        vr_obj = (los * vels[nearest_id]).sum(1)
+        thres = np.clip(0.5 * np.abs(vr_obj), 0.3, 1.0)
+        agree = np.isfinite(dist.min(0)) & ~in_obj & (np.abs(vr - vr_obj) <= thres) & (np.abs(vr_obj) >= 0.5)
+        mov_obj_id[agree] = ids[nearest_id[agree]]
+        objs_vel[agree] = vels[nearest_id[agree]]
+        objs_centre[agree] = centroids[nearest_id[agree]] - pc[agree]
+        objs_size[agree] = sizes[nearest_id[agree]]
+
+    near = np.zeros(num_pts, dtype=bool)
+    movers = states != 0
+    if movers.any():
+        near = points_in_boxes(pc, centres[movers], rots[movers], extents[movers], margin)[0].any(0) & (pts_state != 1)
+
+    cls = (mov_obj_id >= 0).astype(int)
+    cls[~region | (pts_state == 2) | (near & (mov_obj_id < 0))] = -1
+    objs_size[~region] = 0
+
+    return cls, cls_obj_id, objs_vel, objs_centre, objs_size
 
 
 def filter_object_points_box(labels, pc, det_boxes):
@@ -334,29 +358,20 @@ def check_points_in_box(points, cube3d):
     # return
 
 
-def get_gt_flow_new(obj_c1, obj_c2, obj_cls1, obj_cls_id1, obj_cls_id2, pc1, pc1_comp, bboxes1, bboxes2):
-    gt_flow_pc = []
-    for i in range(pc1.size(2)):
-        in_box = False
-        if obj_cls1[i]:
-            if int(obj_cls_id1[i]) in obj_c2.keys():
-                obj_id = int(obj_cls_id1[i])
-
-                t_ego_bbx1 = get_bbx_transformation(bboxes1[obj_id])
-                t_ego_bbx2 = get_bbx_transformation(bboxes2[obj_id])
-                t_bbx1_bbx2 = np.dot(t_ego_bbx2,np.linalg.inv(t_ego_bbx1))
-                pnt_torch = pc1[:, :3, i]
-                gt_p_torch = (torch.tensor(t_bbx1_bbx2, dtype=torch.float32).cuda() @ torch.cat((pnt_torch, torch.ones((pnt_torch.shape[0],1)).cuda()), dim=1).T)[:3]
-
-                # check if gt_p result and gt_p_torch are the same
-                # assert np.allclose(gt_p, gt_p_torch.detach().cpu().numpy())
-
-                # gt_p = get_gt_flow_point(obj_c1[obj_id][0], obj_c2[obj_id][0], pc1[:, :3, i].unsqueeze(2))
-                gt_flow_pc.append(gt_p_torch.unsqueeze(0))
-                in_box = True
-        if not in_box:
-            gt_flow_pc.append(pc1_comp[:, :, i].unsqueeze(2).cuda())
-    return torch.cat(gt_flow_pc, dim=2)
+def get_gt_flow_new(pc, feature, objs_vel, odom_radar, idx, dt=0.1):
+    idx0, idx1 = max(idx - 1, 0), min(idx + 1, len(odom_radar) - 1)
+    ego_motion = np.zeros((4, 4))
+    if idx0 != idx1:
+        ego_motion = np.dot(np.linalg.inv(odom_radar[idx1]) - np.linalg.inv(odom_radar[idx0]), odom_radar[idx])
+        ego_motion = ego_motion / ((idx1 - idx0) * dt)
+    if pc.shape[0] >= 10:
+        los = pc / np.maximum(np.linalg.norm(pc, axis=1, keepdims=True), 1e-6)
+        v_ego, _, rank, _ = np.linalg.lstsq(los[:, :2], feature[:, 1] - feature[:, 2], rcond=None)
+        if rank == 2:
+            ego_motion[:2, 3] = v_ego
+    gt_flow = np.zeros_like(pc)
+    gt_flow[:, :2] = (objs_vel + (pc @ ego_motion[:3, :3].T + ego_motion[:3, 3])[:, :2]) * dt
+    return gt_flow
 
 
 def get_gt_flow(lbl1, lbl2, pc1, pc1_comp):
@@ -540,123 +555,67 @@ def get_bbx_param(obj_info, transforms, sensor):
         rot_m = np.eye(3) @ rot_m
     if sensor == 'radar':
         rot_m = transforms.t_radar_lidar[:3,:3] @ rot_m
-        
-    obbx = o3d.geometry.OrientedBoundingBox(center.T, rot_m, extent.T)
-    
-    return obbx
+    center = center + rot_m[:, 2] * obj_info[0] / 2
+
+    return center, rot_m, extent
 
 
-def get_bbx_transformation(bbx):
-
-    t_ego_bbx = np.zeros((4,4))
-    t_ego_bbx[:3,:3] = bbx.R
-    t_ego_bbx[:3,3] = bbx.center
-    t_ego_bbx[3, 3] = 1
-
-    return t_ego_bbx
-
-
-def get_bbx_param_ego(obj_info, transforms, sensor, ego_motion):
-    
-    ## get box in the radar/lidar coordinates
-    # if sensor == 'lidar':
-    #     center = (transforms.t_lidar_camera @ np.array([obj_info[3],obj_info[4], obj_info[5], 1]))[:3]
-    if sensor == 'radar':
-        center = (transforms.t_radar_camera @ np.array([obj_info[3],obj_info[4], obj_info[5], 1]))
-        center_comp = np.dot(center, np.linalg.inv(ego_motion.T))[:3]
-    # enlarge the box field to include points with meansure errors
-    extent = np.array([obj_info[2], obj_info[1], obj_info[0]]) # l w h
-    angle = [0, 0, -(obj_info[6] + np.pi / 2)]
-    rot_m = R.from_euler('XYZ', angle).as_matrix()
-    if sensor == 'lidar':
-        rot_m = np.eye(3) @ rot_m
-    if sensor == 'radar':
-        rot_m = transforms.t_radar_lidar[:3,:3] @ rot_m
-        
-    obbx_comp = o3d.geometry.OrientedBoundingBox(center_comp.T, rot_m, extent.T)
-    
-    return obbx_comp
+def get_velocity(frames, centres, win, dt=0.1):
+    vel = np.full((len(frames), 2), np.nan)
+    disp = np.zeros(len(frames))
+    num = np.zeros(len(frames))
+    for i in range(len(frames)):
+        m = np.abs(frames - frames[i]) <= win
+        num[i] = m.sum()
+        if num[i] >= 3 and frames[m][-1] - frames[m][0] >= 2:
+            t = (frames[m] - frames[i]) * dt
+            t = t - t.mean()
+            vel[i] = (t[:, None] * (centres[m] - centres[m].mean(0))).sum(0) / (t ** 2).sum()
+            disp[i] = np.linalg.norm(centres[m][-1] - centres[m][0])
+        elif num[i] == 2:
+            j = np.where(m)[0]
+            vel[i] = (centres[j[1]] - centres[j[0]]) / ((frames[j[1]] - frames[j[0]]) * dt)
+            disp[i] = np.linalg.norm(centres[j[1]] - centres[j[0]])
+    return vel, disp, num
 
 
-def filter_moving_boxes_det(raw_detection_labels, lbls):
-    mov_lbl = dict()
-    for i in range(len(raw_detection_labels)):
-        line = raw_detection_labels[i]
-        key = list(lbls.keys())[i]
-        line = line.split(' ')
-        mov = int(line[1])
-        if mov == 1:
-            mov_lbl[key] = lbls[key]
-    return mov_lbl
+def filter_moving_boxes(lbls, transforms, odom_radar, mov_thres=0.5, static_thres=0.2):
+    frames = dict()
+    centres = dict()
+    for i in range(len(lbls)):
+        for key, label in lbls[i].items():
+            centre, _, _ = get_bbx_param([label.h, label.w, label.l, label.x, label.y, label.z, label.ry], transforms[i], 'radar')
+            if key not in frames:
+                frames[key] = []
+                centres[key] = []
+            frames[key].append(i)
+            centres[key].append(np.dot(odom_radar[i], np.append(centre, 1))[:2])
 
+    states = [dict() for i in range(len(lbls))]
+    vels = [dict() for i in range(len(lbls))]
+    for key in frames.keys():
+        f = np.array(frames[key])
+        c = np.array(centres[key])
+        vel, _, _ = get_velocity(f, c, 5)
+        vel_long, disp, num = get_velocity(f, c, 10)
+        speed = np.linalg.norm(vel, axis=1)
+        speed_long = np.linalg.norm(vel_long, axis=1)
+        known = ~np.isnan(speed)
 
-def filter_moving_boxes(lbls0, lbls1, transforms0, transforms1, mov_thres, pc0, pc1):
-    boxes0_comp = dict()
-    boxes1 = dict()
-    types = dict()
-    odom_cam_0 = transforms0.t_odom_camera
-    odom_cam_1 = transforms1.t_odom_camera
-    cam_radar_0 = transforms0.t_camera_radar
-    cam_radar_1 = transforms1.t_camera_radar
-    odom_radar_0 = np.dot(odom_cam_0,cam_radar_0)
-    odom_radar_2 = np.dot(odom_cam_1,cam_radar_1)
-    ego_motion = np.dot(np.linalg.inv(odom_radar_0), odom_radar_2)
+        mov = known & (speed >= mov_thres) & (speed_long >= 0.5 * mov_thres) & (disp >= np.minimum(0.5, 0.5 * speed * num * 0.1))
+        state = np.full(len(f), 2)
+        state[known & (speed < static_thres) & ~mov] = 0
+        state[mov] = 1
+        state[known & ~mov & (speed_long < static_thres)] = 0
+        if np.linalg.norm(c.max(0) - c.min(0)) < 1.5:
+            state[state == 1] = 2
 
-    for key, label in lbls0.items():
-        
-        boxes0_comp[label.id] = get_bbx_param_ego([label.h, label.w, label.l, label.x, label.y, label.z, label.ry], transforms0, 'radar', ego_motion)
-        
-        # pc_ = o3d.utility.Vector3dVector(pc[0].T)
-        # in_box_idx = box.get_point_indices_within_bounding_box(pc_)
+        for j, i in enumerate(f):
+            if lbls[i][key].type in ['bicycle_rack', 'human_depiction']:
+                state[j] = 0
+            if lbls[i][key].type == 'DontCare':
+                state[j] = 2
+            states[i][key] = state[j]
+            vels[i][key] = np.dot(odom_radar[i][:2, :2].T, vel[j])
 
-    for key, label in lbls1.items():
-        boxes1[label.id] = get_bbx_param([label.h, label.w, label.l, label.x, label.y, label.z, label.ry], transforms0, 'radar')
-        types[label.id] = label.type
-    
-    mov_index = dict()
-    mov_lbl = dict()
-
-    for key1, box1 in boxes1.items():
-        if key1 in boxes0_comp:
-            
-            centre0 = boxes0_comp[key1].get_center()
-            centre1 = boxes1[key1].get_center()
-
-            if types[key1] == 'Pedestrian':
-                thres = 0.06
-            elif types[key1] == 'Car':
-                thres = 0.15
-            elif types[key1] == 'truck':
-                thres = 0.15
-            elif types[key1] == 'Cyclist':
-                thres = 0.10
-            elif types[key1] == 'rider':
-                thres = 0.10
-            elif types[key1] == 'bicycle':
-                thres = 0.10
-            elif types[key1] == 'ride_uncertain':
-                thres = 0.10
-            # elif types[key1] == 'bicycle_rack':
-            #     thres = 0.08
-            elif types[key1] == 'ride_other':
-                thres = 0.10
-            elif types[key1] == 'motor':
-                thres = 0.10
-            elif types[key1] == 'moped_scooter':
-                thres = 0.10
-            # elif types[key1] == 'other_vehicle':
-            #     thres = 0.11
-            elif types[key1] == 'human_depiction':
-                thres = 0.06
-            else:
-                thres = 0.20
-
-            # thres = 0.03
-                
-            if np.abs(np.linalg.norm(centre0 - centre1)) > thres:
-                mov_index[key1] = True
-                mov_lbl[key1] = lbls1[key1]
-            else:
-                mov_index[key1] = False
-    
-    return mov_index, mov_lbl
+    return states, vels

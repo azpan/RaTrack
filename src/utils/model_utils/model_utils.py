@@ -1,17 +1,9 @@
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from time import time
 import numpy as np
-
-from models.utils.flowstep3d import GRU
-from models.pointnet2_utils import PointNetSetAbstraction, PointNetSetAbstractionMsg
-from models.update import ConvGRU
-from lib import pointnet2_utils as pointutils
-from lib.pointnet2_modules import PointnetFPModule, PointnetSAModuleMSG
-from models.pointnet2_utils import PointNetFeaturePropagation
-
-# from models.track4d import PNHead
 
 
 def square_distance(src, dst):
@@ -82,380 +74,210 @@ def farthest_point_sample(xyz, npoint):
     return centroids
 
 
-def knn_point(nsample, xyz, new_xyz):
+def knn_point(nsample, xyz, new_xyz, mask, new_mask):
     """
     Input:
         nsample: max sample number in local region
         xyz: all points, [B, N, C]
         new_xyz: query points, [B, S, C]
+        mask: valid points, [B, N]
+        new_mask: valid query points, [B, S]
     Return:
         group_idx: grouped points index, [B, S, nsample]
+        group_mask: valid neighbours, [B, S, nsample]
     """
-    sqrdists = square_distance(new_xyz, xyz)
-    try:
-        _, group_idx = torch.topk(sqrdists, nsample, dim=-1, largest=False, sorted=False)
-    except:
-        print()
-    return group_idx
+    dists = torch.cdist(new_xyz, xyz)
+    dists = dists.masked_fill(~(new_mask.unsqueeze(2) & mask.unsqueeze(1)), float('inf'))
+    dists, group_idx = torch.topk(dists, min(nsample, xyz.shape[1]), dim=-1, largest=False)
+    return group_idx, torch.isfinite(dists)
 
 
-class MultiScaleEncoder(nn.Module):
-    def __init__(self, radius, nsample, in_channel, mlp, mlp2):
-        super(MultiScaleEncoder, self).__init__()
+class LocalAttention(nn.Module):
+    def __init__(self, in_channel, att_channel, rel_channel, nhead, dropout):
+        super(LocalAttention, self).__init__()
+        self.nhead = nhead
+        self.norm1 = nn.LayerNorm(in_channel)
+        self.q = nn.Linear(in_channel, att_channel)
+        self.k = nn.Linear(in_channel, att_channel)
+        self.v = nn.Linear(in_channel, att_channel)
+        self.rel_v = nn.Linear(rel_channel, att_channel)
+        self.rel_b = nn.Linear(rel_channel, nhead)
+        self.proj = nn.Linear(att_channel, in_channel)
+        self.norm2 = nn.LayerNorm(in_channel)
+        self.mlp = nn.Sequential(nn.Linear(in_channel, 2 * in_channel), nn.GELU(),
+                                 nn.Linear(2 * in_channel, in_channel))
+        self.drop = nn.Dropout(dropout)
 
-        self.ms_ls = nn.ModuleList()
-        num_sas = len(radius)
-        for l in range(num_sas):
-            self.ms_ls.append(PointLocalFeature(radius[l],
-                                                nsample[l], in_channel=in_channel, mlp=mlp, mlp2=mlp2))
-
-    def forward(self, xyz, features):
-
-        new_features = torch.zeros(0).cuda()
-
-        for i, sa in enumerate(self.ms_ls):
-            new_features = torch.cat((new_features, sa(xyz, features)), dim=1)
-
-        return new_features
+    def forward(self, points, ctx, idx, rel, mask):
+        B, N, K = idx.shape
+        ctx = self.norm1(ctx)
+        q = self.q(self.norm1(points)).view(B, N, 1, self.nhead, -1)
+        k = index_points(self.k(ctx), idx).view(B, N, K, self.nhead, -1)
+        att = (q * k).sum(-1) / math.sqrt(k.shape[-1]) + self.rel_b(rel)
+        att = att.masked_fill(~mask.unsqueeze(-1), float('-inf')).softmax(dim=2)
+        v = (index_points(self.v(ctx), idx) + self.rel_v(rel)).view(B, N, K, self.nhead, -1)
+        new_points = (att.unsqueeze(-1) * v).sum(2).view(B, N, -1)
+        points = points + self.drop(self.proj(new_points))
+        return points + self.drop(self.mlp(self.norm2(points)))
 
 
 class PointLocalFeature(nn.Module):
-    def __init__(self, radius, nsample, in_channel, mlp, mlp2):
+    def __init__(self, nsample, in_channel, out_channel, dropout=0.1):
         super(PointLocalFeature, self).__init__()
-        self.radius = radius
         self.nsample = nsample
-        self.mlp_convs = nn.ModuleList()
-        self.mlp_bns = nn.ModuleList()
-        self.mlp2_convs = nn.ModuleList()
-        self.mlp2_bns = nn.ModuleList()
-        last_channel = in_channel
-        for out_channel in mlp:
-            self.mlp_convs.append(nn.Conv2d(last_channel, out_channel, 1, bias=False))
-            self.mlp_bns.append(nn.BatchNorm2d(out_channel))
-            last_channel = out_channel
+        self.embed = nn.Sequential(nn.Linear(in_channel, out_channel), nn.GELU(), nn.Linear(out_channel, out_channel))
+        self.rel_mlp = nn.Sequential(nn.Linear(6, 32), nn.GELU(), nn.Linear(32, 32))
+        self.att = nn.ModuleList()
+        for l in range(2):
+            self.att.append(LocalAttention(out_channel, 48, 32, 4, dropout))
 
-        last_channel = mlp[-1]
-        for out_channel in mlp2:
-            self.mlp2_convs.append(nn.Conv2d(last_channel, out_channel, 1, bias=False))
-            self.mlp2_bns.append(nn.BatchNorm2d(out_channel))
-            last_channel = out_channel
+    def forward(self, xyz, features, mask):
 
-        self.queryandgroup = pointutils.QueryAndGroup(radius, nsample)
+        los = F.normalize(xyz, dim=-1)
+        rcs = (features[..., 0].clamp(-60, 40) + 10.0) / 20.0
+        vr = features[..., 1].clamp(-15, 15)
+        points = torch.stack((xyz[..., 0] / 50.0, xyz[..., 1] / 25.0, xyz[..., 2] / 5.0,
+                              xyz[..., :2].norm(dim=-1) / 50.0, rcs, vr / 5.0, torch.tanh(features[..., 1] * 2.0),
+                              vr * los[..., 0] / 5.0, vr * los[..., 1] / 5.0), dim=-1)
 
-    def forward(self, xyz, points):
+        knn_idx, knn_mask = knn_point(self.nsample, xyz[..., :2], xyz[..., :2], mask, mask)
+        knn_mask = knn_mask | ~mask.unsqueeze(-1)
+        direction_xyz = index_points(xyz, knn_idx) - xyz.unsqueeze(2)
+        rel = torch.cat((direction_xyz / 2.0, direction_xyz[..., :2].norm(dim=-1, keepdim=True) / 2.0,
+                         (index_points(vr.unsqueeze(-1), knn_idx) - vr[:, :, None, None]) / 2.0,
+                         index_points(rcs.unsqueeze(-1), knn_idx) - rcs[:, :, None, None]), dim=-1)
+        rel = self.rel_mlp(rel)
 
-        device = xyz.device
-        B, C, N = xyz.shape
-        xyz_t = xyz.permute(0, 2, 1).contiguous()
-        new_points = self.queryandgroup(xyz_t, xyz_t, points)
-
-        for i, conv in enumerate(self.mlp_convs):
-            bn = self.mlp_bns[i]
-            new_points = F.relu(bn(conv(new_points)))
-
-        new_points = torch.max(new_points, -1)[0].unsqueeze(2)
-
-        for i, conv in enumerate(self.mlp2_convs):
-            bn = self.mlp2_bns[i]
-            new_points = F.relu(bn(conv(new_points)))
-        new_points = new_points.squeeze(2)
+        new_points = self.embed(points)
+        for att in self.att:
+            new_points = att(new_points, new_points, knn_idx, rel, knn_mask)
 
         return new_points
 
 
 class FeatureCorrelator(nn.Module):
-    def __init__(self, nsample, in_channel, mlp, bn=False, use_leaky=True):
+    def __init__(self, nsample, in_channel, dropout=0.1):
         super(FeatureCorrelator, self).__init__()
         self.nsample = nsample
-        self.bn = bn
-        self.mlp_convs = nn.ModuleList()
-        self.mlp2 = nn.ModuleList()
-        if bn:
-            self.mlp_bns = nn.ModuleList()
-            self.mlp_bns2 = nn.ModuleList()
-        last_channel = in_channel
-        for out_channel in mlp:
-            # add extra channel for motion seg
-            # out_channel += 1
-            self.mlp_convs.append(nn.Conv2d(last_channel, out_channel, 1))
-            if bn:
-                self.mlp_bns.append(nn.BatchNorm2d(out_channel))
-            last_channel = out_channel
-        self.cls_mlp = nn.Linear(16, 1)
+        self.age_emb = nn.Embedding(2, in_channel)
+        self.rel_mlp = nn.Sequential(nn.Linear(14, 32), nn.GELU(), nn.Linear(32, 32))
+        self.att = nn.ModuleList()
+        for l in range(3):
+            self.att.append(LocalAttention(in_channel, 48, 32, 4, dropout))
+        self.norm = nn.LayerNorm(in_channel)
+        self.fuse = nn.Sequential(nn.Linear(2 * in_channel, in_channel), nn.GELU())
 
-        self.weightnet1 = WeightNet(3, last_channel)
-        self.weightnet2 = WeightNet(3, last_channel)
-
-        self.relu = nn.ReLU(inplace=True) if not use_leaky else nn.LeakyReLU(0.1, inplace=True)
-
-        self.sig = nn.Sigmoid()
-
-    def forward(self, pc1, pc2, feature1, feature2):
+    def forward(self, pc1, pc2, feature1, feature2, points1, points2, mask1, mask2, dt=0.1):
         """
-        Cost Volume layer for Flow Estimation
         Input:
-            xyz1: input points position data, [B, C, N1]
-            xyz2: input points position data, [B, C, N2]
-            points1: input points data, [B, D, N1]
-            points2: input points data, [B, D, N2]
+            pc1: input points position data, [B, N1, C]
+            pc2: input points position data of the previous frame, [B, N2, C]
+            feature1: input points RCS and radial velocity, [B, N1, 2]
+            feature2: input points RCS and radial velocity, [B, N2, 2]
+            points1: input points data, [B, N1, D]
+            points2: input points data, [B, N2, D]
         Return:
-            new_points: upsample points feature data, [B, D', N1]
+            new_points: points feature data, [B, N1, D]
         """
-        # import ipdb; ipdb.set_trace()
+        B, N1, C = pc1.shape
+        _, N2, _ = pc2.shape
 
-        B, C, N1 = pc1.shape
-        _, _, N2 = pc2.shape
-        _, D1, _ = feature1.shape
-        _, D2, _ = feature2.shape
-        pc1 = pc1.permute(0, 2, 1)
-        pc2 = pc2.permute(0, 2, 1)
-        feature1 = feature1.permute(0, 2, 1)
-        feature2 = feature2.permute(0, 2, 1)
+        rcs1 = (feature1[..., 0].clamp(-60, 40) + 10.0) / 20.0
+        rcs2 = (feature2[..., 0].clamp(-60, 40) + 10.0) / 20.0
+        vr1 = feature1[..., 1].clamp(-15, 15)
+        vr2 = feature2[..., 1].clamp(-15, 15)
 
-        # point-to-patch Volume
-        knn_idx = knn_point(self.nsample, pc2, pc1)  # B, N1, nsample
-        neighbor_xyz = index_points(pc2, knn_idx)
-        direction_xyz = neighbor_xyz - pc1.reshape(B, N1, 1, C)
+        pc2_warp = pc2[..., :2] + F.normalize(pc2, dim=-1)[..., :2] * (vr2 * dt).unsqueeze(-1)
 
-        grouped_feature2 = index_points(feature2, knn_idx)  # B, N1, nsample, D2
-        grouped_feature1 = feature1.reshape(B, N1, 1, D1)
-        grouped_feature1 = grouped_feature1.repeat(1, 1, self.nsample, 1)
-        new_features = torch.cat([grouped_feature1, grouped_feature2, direction_xyz], dim=-1)  # B, N1, nsample, D1+D2+3
-        new_features = new_features.permute(0, 3, 2, 1)  # [B, D1+D2+3, nsample, N1]
+        knn_idx1, knn_mask1 = knn_point(self.nsample, pc1[..., :2], pc1[..., :2], mask1, mask1)
+        knn_idx2, knn_mask2 = knn_point(self.nsample, pc2_warp, pc1[..., :2], mask2, mask1)
+        knn_idx = torch.cat((knn_idx1, knn_idx2 + N1), dim=-1)
+        knn_mask = torch.cat((knn_mask1, knn_mask2), dim=-1) | ~mask1.unsqueeze(-1)
 
-        for i, mlp in enumerate(self.mlp_convs):
-            if self.bn:
-                bn = self.mlp_bns[i]
-                new_features = self.relu(bn(mlp(new_features)))
-            else:
-                new_features = self.relu(mlp(new_features))
+        xyz = torch.cat((pc1, pc2), dim=1)
+        xyz_warp = torch.cat((pc1[..., :2], pc2_warp), dim=1)
+        vr = torch.cat((vr1, vr2), dim=1).unsqueeze(-1)
+        rcs = torch.cat((rcs1, rcs2), dim=1).unsqueeze(-1)
+        age = torch.cat((torch.zeros_like(vr1), torch.ones_like(vr2) * dt), dim=1).unsqueeze(-1)
 
-        # weighted sum
-        weights = self.weightnet1(direction_xyz.permute(0, 3, 2, 1))  # B C nsample N1
+        direction_xyz = index_points(xyz, knn_idx) - pc1.unsqueeze(2)
+        direction_warp = index_points(xyz_warp, knn_idx) - pc1[..., :2].unsqueeze(2)
+        neighbor_age = index_points(age, knn_idx)
+        rate = torch.where(neighbor_age > 0, 1.0 / neighbor_age.clamp(min=dt), torch.zeros_like(neighbor_age))
+        rel = torch.cat((direction_xyz[..., :2] / 2.0, direction_warp / 2.0, direction_xyz[..., 2:] / 2.0,
+                         direction_xyz[..., :2].norm(dim=-1, keepdim=True) / 2.0,
+                         direction_warp.norm(dim=-1, keepdim=True) / 2.0,
+                         (index_points(vr, knn_idx) - vr1[:, :, None, None]) / 2.0, neighbor_age / 0.3,
+                         index_points(rcs, knn_idx) - rcs1[:, :, None, None],
+                         (-direction_xyz[..., :2] * rate / 5.0).clamp(-4, 4),
+                         (-direction_warp * rate / 5.0).clamp(-4, 4)), dim=-1)
+        rel = self.rel_mlp(rel)
 
-        new_features = torch.sum(weights * new_features, dim=2)  # B C N
+        new_points = points1 + self.age_emb.weight[0]
+        points2 = points2 + self.age_emb.weight[1]
+        for att in self.att:
+            new_points = att(new_points, torch.cat((new_points, points2), dim=1), knn_idx, rel, knn_mask)
+        new_points = self.norm(new_points)
 
-        # Patch to Patch Cost
-        knn_idx = knn_point(self.nsample, pc1, pc1)  # B, N1, nsample
-        neighbor_xyz = index_points(pc1, knn_idx)
-        direction_xyz = neighbor_xyz - pc1.view(B, N1, 1, C)
+        # concat local and global features
+        gfeat = new_points.masked_fill(~mask1.unsqueeze(-1), float('-inf')).max(dim=1)[0]
+        gfeat = torch.where(torch.isfinite(gfeat), gfeat, torch.zeros_like(gfeat))
+        new_points = self.fuse(torch.cat((new_points, gfeat.unsqueeze(1).expand(B, N1, gfeat.shape[-1])), dim=-1))
 
-        # weights for group cost
-        weights = self.weightnet2(direction_xyz.permute(0, 3, 2, 1))  # B C nsample N1
-        new_features = index_points(new_features.permute(0, 2, 1),
-                                    knn_idx)  # B, N1, nsample, C
-        new_features = weights * new_features.permute(0, 3, 2, 1)
-        new_features = torch.sum(new_features, dim=2)  # B C N
-
-        return new_features
+        return new_points
 
 
 class FlowDecoder(nn.Module):
-    def __init__(self, fc_inch, args):
+    def __init__(self, fc_inch):
         super(FlowDecoder, self).__init__()
-        # multi-scale flow embeddings propogation
-        # different scale share the same mlps hyper-parameters
-        ep_radius = [2.0, 4.0, 8.0, 16.0]
-        ep_inch = fc_inch * 2 + 5
-        ep_mlp2s = [int(fc_inch / 8), int(fc_inch / 8), int(fc_inch / 8)]
-        num_eps = len(ep_radius)
-        self.mse = PNHead(args.npoints,  ep_inch)
         # scene flow predictor
-        sf_inch = num_eps * ep_mlp2s[-1] * 2
-        sf_mlps = [int(sf_inch / 2), int(sf_inch / 4), int(sf_inch / 8)]
-        self.fp = FlowPredictor(in_channel=sf_inch, mlp=sf_mlps)
-        self.cp = ClsPredictor(in_channel=sf_inch, mlp=sf_mlps)
+        self.fp = FlowPredictor(in_channel=fc_inch)
+        self.cp = ClsPredictor(in_channel=fc_inch)
+        self.off = nn.Linear(fc_inch, 3)
+        self.size = nn.Linear(fc_inch, 1)
+        nn.init.zeros_(self.off.weight)
+        nn.init.zeros_(self.off.bias)
+        nn.init.zeros_(self.size.weight)
+        nn.init.zeros_(self.size.bias)
 
-        self.mlp2 = nn.ModuleList()
-        last_channel2 = 3
-        for out_channel in [1]:
-            # add extra channel for motion seg
-            self.mlp2.append(nn.Linear(last_channel2, out_channel))
-            last_channel2 = out_channel
+    def forward(self, pc1, feature1, new_features):
 
-        self.gru2 = nn.GRU(input_size=fc_inch, hidden_size=fc_inch)
-        self.sig = nn.Sigmoid()
-        self.pnnGru = GRU(1024, fc_inch // 2, fc_inch // 2, False)
-        self.torchGRU = nn.GRU(fc_inch // 2, fc_inch // 2, 5)
+        cls = self.cp(new_features)
+        output = self.fp(pc1, feature1, new_features)
+        offset = self.off(new_features)
+        size = self.size(new_features).squeeze(2)
 
-    def forward(self, pc1, feature1, pc1_features, cor_features, h):
-
-        cls = self.cp(cor_features)
-
-        if feature1 is not None:
-            embeddings = torch.cat((feature1, pc1_features, cor_features), dim=1)
-        else:
-            embeddings = torch.cat((pc1_features, cor_features), dim=1)
-        ## multi-scale flow embeddings propogation
-        new_xyz, prop_features = self.mse(pc1.permute(0, 2, 1).contiguous(), embeddings)
-        gfeat = torch.max(prop_features, -1)[0].unsqueeze(2)
-
-        # No-GRU test 
-        if h is None:
-            h = torch.zeros(5, 1, 128).cuda()
-        gfeat, h = self.torchGRU(gfeat.permute(2, 0, 1), h)
-        gfeat = gfeat.permute(1, 2, 0)
-        
-        gfeat = gfeat.expand(prop_features.size()[0], prop_features.size()[1], pc1.size()[2])
-        new_features = torch.cat((prop_features, gfeat), dim=1)
-
-        ## initial scene flow prediction
-        output = self.fp(new_features)
-
-        return output, h, prop_features, cls
+        return output, cls, offset, size
 
 
 class FlowPredictor(nn.Module):
-    def __init__(self, in_channel, mlp):
+    def __init__(self, in_channel, dt=0.1):
         super(FlowPredictor, self).__init__()
-        self.sf_mlp = nn.ModuleList()
-        last_channel = in_channel
-        for out_channel in mlp:
-            self.sf_mlp.append(nn.Sequential(nn.Conv2d(last_channel, out_channel, 1, bias=False),
-                                             nn.BatchNorm2d(out_channel),
-                                             nn.ReLU(inplace=False)))
-            last_channel = out_channel
+        self.dt = dt
+        self.linear = nn.Linear(in_channel, 2)
+        nn.init.zeros_(self.linear.weight)
+        nn.init.zeros_(self.linear.bias)
 
-        self.conv2 = nn.Conv2d(mlp[-1], 3, 1, bias=False)
+    def forward(self, pc, feature, feat):
 
-    def forward(self, feat):
+        los = F.normalize(pc[..., :2], dim=-1)
+        tan = torch.stack((-los[..., 1], los[..., 0]), dim=-1)
+        res = self.linear(feat)
+        output = (feature[..., 1:2] + res[..., :1]) * los + res[..., 1:] * tan
+        output = torch.cat((output, torch.zeros_like(output[..., :1])), dim=-1) * self.dt
 
-        feat = feat.unsqueeze(3)
-        for conv in self.sf_mlp:
-            feat = conv(feat)
-
-        output = self.conv2(feat)
-
-        return output.squeeze(3)
+        return output
 
 
 class ClsPredictor(nn.Module):
-    def __init__(self, in_channel, mlp):
+    def __init__(self, in_channel):
         super(ClsPredictor, self).__init__()
-        self.sf_mlp = nn.ModuleList()
-        last_channel = in_channel
-        for out_channel in mlp:
-            self.sf_mlp.append(nn.Sequential(nn.Conv2d(last_channel, out_channel, 1, bias=False),
-                                             nn.BatchNorm2d(out_channel),
-                                             nn.ReLU(inplace=False)))
-            last_channel = out_channel
-
-        self.conv2 = nn.Conv2d(mlp[-1], 3, 1, bias=False)
-        self.linear = nn.Linear(3, 1)
+        self.linear = nn.Linear(in_channel, 1)
         self.sig = nn.Sigmoid()
 
     def forward(self, feat):
 
-        feat = feat.unsqueeze(3)
-        for conv in self.sf_mlp:
-            feat = conv(feat)
-
-        output = self.conv2(feat)
-        output = self.linear(output.squeeze(3).permute(0, 2, 1))
+        output = self.linear(feat)
         output = self.sig(output)
 
         return output.squeeze(2)
-
-class WeightNet(nn.Module):
-
-    def __init__(self, in_channel, out_channel, hidden_unit=[8, 8], bn=False):
-        super(WeightNet, self).__init__()
-
-        self.bn = bn
-        self.mlp_convs = nn.ModuleList()
-        self.mlp_bns = nn.ModuleList()
-        if hidden_unit is None or len(hidden_unit) == 0:
-            self.mlp_convs.append(nn.Conv2d(in_channel, out_channel, 1))
-            self.mlp_bns.append(nn.BatchNorm2d(out_channel))
-        else:
-            self.mlp_convs.append(nn.Conv2d(in_channel, hidden_unit[0], 1))
-            self.mlp_bns.append(nn.BatchNorm2d(hidden_unit[0]))
-            for i in range(1, len(hidden_unit)):
-                self.mlp_convs.append(nn.Conv2d(hidden_unit[i - 1], hidden_unit[i], 1))
-                self.mlp_bns.append(nn.BatchNorm2d(hidden_unit[i]))
-            self.mlp_convs.append(nn.Conv2d(hidden_unit[-1], out_channel, 1))
-            self.mlp_bns.append(nn.BatchNorm2d(out_channel))
-
-    def forward(self, localized_xyz):
-        # xyz : BxCxKxN
-
-        weights = localized_xyz
-        for i, conv in enumerate(self.mlp_convs):
-            if self.bn:
-                bn = self.mlp_bns[i]
-                weights = F.relu(bn(conv(weights)))
-            else:
-                weights = F.relu(conv(weights))
-
-        return weights
-
-
-class PNHead(nn.Module):
-    def __init__(self, sample_point_num, in_channels):
-        super(PNHead, self).__init__()
-
-        self.sa1 = PointnetSAModuleMSG(npoint=sample_point_num, radii=[2, 4], nsamples=[4, 8], mlps=[[in_channels, 16, 16, 32], [in_channels, 16, 16, 32]])
-        self.sa2 = PointnetSAModuleMSG(npoint=sample_point_num, radii=[4, 8], nsamples=[8, 16], mlps=[[3+32, 32, 32], [3+32, 32, 64]])
-        self.sa3 = PointnetSAModuleMSG(npoint=sample_point_num, radii=[8, 16], nsamples=[16, 32], mlps=[[3+64, 64, 64], [3+64, 64, 64]])
-
-        self.fp3 = PointnetFPModule(mlp=[128, 128])
-        self.fp2 = PointnetFPModule(mlp=[160, 128])
-        self.fp1 = PointnetFPModule(mlp=[128, 128])
-        
-        self.linear1 = nn.Linear(64, 32)
-        self.linear2 = nn.Linear(96, 64)
-        self.linear3 = nn.Linear(128, 64)
-
-    def forward(self, pc, features):
-        l0_points = features.contiguous()
-        l0_xyz = pc.contiguous()
-
-        l1_xyz, l1_points = self.sa1(l0_xyz, l0_points)
-        l1_points = self.linear1(l1_points.permute(0, 2, 1)).permute(0, 2, 1).contiguous()
-        l2_xyz, l2_points = self.sa2(l1_xyz, l1_points)
-        l2_points = self.linear2(l2_points.permute(0, 2, 1)).permute(0, 2, 1).contiguous()
-        l3_xyz, l3_points = self.sa3(l2_xyz, l2_points)
-        l3_points = self.linear3(l3_points.permute(0, 2, 1)).permute(0, 2, 1).contiguous()
-        
-        l2_points = self.fp3(l2_xyz, l3_xyz, l2_points, l3_points)
-        l1_points = self.fp2(l1_xyz, l2_xyz, l1_points, l2_points)
-        l0_points = self.fp1(l0_xyz, l1_xyz, None, l1_points)
-
-        return l3_xyz, l0_points
-
-class PNHead_UpScale_seg(nn.Module):
-    def __init__(self, sample_point_num, in_channels):
-        super(PNHead_UpScale_seg, self).__init__()
-        self.fp3 = PointnetFPModule(mlp=[64+128+256+256, 128, 128])
-        self.sa1 = PointnetSAModuleMSG(npoint=sample_point_num, 
-                                       radii=[0.1, 0.4, 0.8, 1.6],
-                                       nsamples=[4096, 1024, 256, 64],
-                                       mlps=[[in_channels, 128, 128, 256], [in_channels, 128, 128, 256], [in_channels, 128, 128, 256], [in_channels, 128, 128, 256]])
-        self.conv1 = nn.Conv1d(64, 64, 1)
-        self.bn1 = nn.BatchNorm1d(64)
-        self.drop1 = nn.Dropout(0.5)
-        self.conv2 = nn.Conv1d(64, 1, 1)
-        self.sig = nn.Sigmoid()
-        self.lin = nn.Linear(32, 1)
-        self.max_pool = nn.MaxPool1d(2)
-
-    def forward(self, pc, features):
-        l0_points = features
-        l0_xyz = pc
-
-        l1_xyz, l1_points = self.sa1(l0_xyz, l0_points)
-        l2_xyz, l2_points = self.sa2(l1_xyz, l1_points)
-        l3_xyz, l3_points = self.sa3(l2_xyz, l2_points)
-
-        l2_points = self.fp3(l2_xyz, l3_xyz, l2_points, l3_points)
-        l1_points = self.fp2(l1_xyz, l2_xyz, l1_points, l2_points)
-        l0_points = self.fp1(l0_xyz, l1_xyz, None, l1_points)
-
-        x = self.drop1(F.leaky_relu(self.bn1(self.conv1(l0_points))))
-        x = self.conv2(x)
-        x = F.log_softmax(x, dim=1)
-        x = x.permute(0, 2, 1)
-        x = x.permute(0, 2, 1)
-        x = self.sig(x)
-
-        return x

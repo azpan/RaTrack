@@ -1,4 +1,5 @@
 import os.path
+import json
 import struct
 from datetime import time
 
@@ -12,6 +13,7 @@ from .kitti.kitti_oxts import load_oxts
 
 from vod.configuration import VodTrackLocations
 from vod.frame import FrameDataLoader, FrameTransformMatrix
+from models.utils.track4d_utils import filter_moving_boxes, filter_object_points, get_gt_flow_new
 
 # from kitti.kitti_oxts import
 
@@ -28,8 +30,9 @@ class TrackingDataVOD(Dataset):
         self.dataset_path = args.dataset_path
         # set params
         self.dir = data_dir
-        self.index_incre = 0
-        self.is_new_seq = True
+        self.npoints = args.npoints
+        self.num_frames = 1 if self.eval else args.num_frames
+        self.aug = args.aug and not self.eval
 
         test = ['delft_7','delft_8','delft_16','delft_18','delft_20','delft_21','delft_25']
         val = ['delft_1','delft_10','delft_14','delft_22']
@@ -40,95 +43,103 @@ class TrackingDataVOD(Dataset):
             self.clips = val
         else:
             self.clips = train
-        self.current_first = 0
-        self.current_last = 0
-        self.clip_idx = -1
-        self.current_frame = 0
 
-
-    def __getitem__(self, index):
-
-        new_seq = False
-
-        if self.current_frame + 1 > self.current_last:
-            self.clip_idx += 1
-            if self.clip_idx >= len(self.clips):
-                self.clip_idx = 0
-            txt_path = os.path.join(self.clips_dir, self.clips[self.clip_idx] + '.txt')
-            with open(txt_path) as f:
-                frames = f.read().splitlines()
-            self.current_first = int(frames[0])
-            self.current_last = int(frames[-1])
-            self.current_frame = self.current_first
-            new_seq = True
-
-        while True:
-            try:
-                kitti_locations = VodTrackLocations(root_dir=self.dataset_path,
-                                                output_dir=self.dataset_path,
-                                                frame_set_path="",
-                                                pred_dir="",
-                                                )
-                
-                frame_data_0 = FrameDataLoader(kitti_locations=kitti_locations,
-                                            frame_number=str(self.current_frame+1).zfill(5))
-                frame_data_1 = FrameDataLoader(kitti_locations=kitti_locations,
-                                            frame_number=str(self.current_frame).zfill(5))
-                frame_data_last = FrameDataLoader(kitti_locations=kitti_locations,
-                                            frame_number=str(self.current_frame-1).zfill(5))
-
-                raw_pc0 = frame_data_0.radar_data[:, :3]
-                raw_pc1 = frame_data_1.radar_data[:, :3]
-
-                features0 = frame_data_0.radar_data[:, 3:6]
-                features1 = frame_data_1.radar_data[:, 3:6]
-
-                transforms0 = FrameTransformMatrix(frame_data_0)
-                transforms1 = FrameTransformMatrix(frame_data_1)
-                transforms_last = FrameTransformMatrix(frame_data_last)
-                
-                raw_pc_last_lidar = frame_data_last.lidar_data[:, :3]
-                raw_pc0_lidar = frame_data_0.lidar_data[:, :3]
-                raw_pc1_lidar = frame_data_1.lidar_data[:, :3]
-
-                n0_ = raw_pc_last_lidar.shape[0]
-                pts_3d_hom0_ = np.hstack((raw_pc_last_lidar, np.ones((n0_, 1))))
-                raw_pc_last_lidar = homogeneous_transformation(pts_3d_hom0_, transforms_last.t_lidar_radar)
-                
-                n1_ = raw_pc0_lidar.shape[0]
-                pts_3d_hom1_ = np.hstack((raw_pc0_lidar, np.ones((n1_, 1))))
-                raw_pc0_lidar = homogeneous_transformation(pts_3d_hom1_, transforms0.t_lidar_radar)
-                
-                n2_ = raw_pc1_lidar.shape[0]
-                pts_3d_hom2_ = np.hstack((raw_pc1_lidar, np.ones((n2_, 1))))
-                raw_pc1_lidar = homogeneous_transformation(pts_3d_hom2_, transforms1.t_lidar_radar)
-
-                odom_cam_0 = transforms0.t_odom_camera
-                odom_cam_1 = transforms1.t_odom_camera
-                cam_radar_0 = transforms0.t_camera_radar
-                cam_radar_1 = transforms1.t_camera_radar
-                odom_radar_0 = np.dot(odom_cam_0,cam_radar_0)
-                odom_radar_2 = np.dot(odom_cam_1,cam_radar_1)
-                ego_motion = np.dot(np.linalg.inv(odom_radar_0), odom_radar_2) 
-
-                comp_hom = np.hstack((raw_pc0, np.ones((raw_pc0.shape[0], 1))))
-                raw_pc0_comp = np.dot(comp_hom, np.linalg.inv(ego_motion.T))
-
-                curr_idx = self.current_frame + 1
-                self.current_frame += 1
-                return raw_pc0, raw_pc1, features0, features1, raw_pc0_comp, curr_idx, self.clips[self.clip_idx], ego_motion, raw_pc_last_lidar, raw_pc0_lidar, raw_pc1_lidar, new_seq
-
-            except:
-                self.current_frame += 1
-
-    def __len__(self):
-        total = 0
-        for clip in self.clips:
+        self.pcs = []
+        self.features = []
+        self.gts = []
+        self.frames = []
+        self.samples = []
+        kitti_locations = VodTrackLocations(root_dir=self.dataset_path,
+                                            output_dir=self.dataset_path,
+                                            frame_set_path="",
+                                            pred_dir="",
+                                            )
+        for clip_idx, clip in enumerate(self.clips):
             txt_path = os.path.join(self.clips_dir, clip + '.txt')
             with open(txt_path) as f:
                 frames = f.read().splitlines()
-            total += len(frames)
-        return total
+
+            lbls = []
+            transforms = []
+            odom_radar = []
+            for frame in frames:
+                frame_data = FrameDataLoader(kitti_locations=kitti_locations, frame_number=frame)
+                transforms.append(FrameTransformMatrix(frame_data))
+                lbls.append(load_labels(frame_data.raw_tracking_labels, int(frame)).data.get(int(frame), dict()))
+                try:
+                    with open(os.path.join(kitti_locations.pose_dir, frame + '.json')) as f:
+                        odom_cam = np.array(json.loads(f.readline())["odomToCamera"]).reshape(4, 4)
+                    cam_radar = transforms[-1].t_camera_radar
+                    odom_radar.append(np.dot(odom_cam, cam_radar))
+                except:
+                    odom_radar.append(None)
+                self.pcs.append(frame_data.radar_data[:, :3])
+                self.features.append(frame_data.radar_data[:, 3:6])
+                self.frames.append(int(frame))
+
+            for i in range(len(frames)):
+                if odom_radar[i] is None and i + 2 < len(frames):
+                    odom_radar[i] = odom_radar[i + 1] @ np.linalg.inv(odom_radar[i + 2]) @ odom_radar[i + 1]
+                elif odom_radar[i] is None:
+                    odom_radar[i] = odom_radar[i - 1] @ np.linalg.inv(odom_radar[i - 2]) @ odom_radar[i - 1]
+
+            first = len(self.gts)
+            states, vels = filter_moving_boxes(lbls, transforms, odom_radar)
+            for i in range(len(frames)):
+                pc = self.pcs[first + i].astype(np.float64)
+                feature = self.features[first + i]
+                cls, cls_obj_id, objs_vel, objs_centre, objs_size = filter_object_points(lbls[i], states[i], vels[i], pc,
+                                                                                         feature[:, 2], transforms[i])
+                gt_flow = get_gt_flow_new(pc, feature, objs_vel, odom_radar, i)
+                self.gts.append(np.hstack((cls[:, None], cls_obj_id[:, None], gt_flow, objs_centre, objs_size[:, None])))
+
+            last = len(self.gts) - 1
+            for i in range(first, last - self.num_frames + 2, self.num_frames):
+                self.samples.append((i, first, last, clip_idx))
+
+    def __getitem__(self, index):
+
+        idx, first, last, clip_idx = self.samples[index]
+        if not self.eval:
+            idx = min(idx + np.random.randint(self.num_frames), last - self.num_frames + 1)
+
+        raw_pc = np.zeros((self.num_frames + 1, self.npoints, 3), dtype=np.float32)
+        features = np.zeros((self.num_frames + 1, self.npoints, 3), dtype=np.float32)
+        mask = np.zeros((self.num_frames + 1, self.npoints), dtype=bool)
+        gt = np.zeros((self.num_frames + 1, self.npoints, 9), dtype=np.float32)
+        gt[:, :, 0] = -1
+        for i in range(self.num_frames + 1):
+            if idx + i - 1 < first:
+                continue
+            n = self.pcs[idx + i - 1].shape[0]
+            raw_pc[i, :n] = self.pcs[idx + i - 1]
+            features[i, :n] = self.features[idx + i - 1]
+            gt[i, :n] = self.gts[idx + i - 1]
+            mask[i, :n] = True
+        mask_prev = mask[:-1].copy()
+
+        if self.aug:
+            angle = np.radians(np.random.uniform(-20, 20))
+            flip = np.random.choice([-1.0, 1.0])
+            rot = np.array([[np.cos(angle), -np.sin(angle) * flip], [np.sin(angle), np.cos(angle) * flip]], dtype=np.float32)
+            raw_pc[:, :, :2] = raw_pc[:, :, :2] @ rot.T
+            gt[:, :, 2:4] = gt[:, :, 2:4] @ rot.T
+            gt[:, :, 5:7] = gt[:, :, 5:7] @ rot.T
+            raw_pc[:, :, :2] += np.random.normal(0, 0.03, raw_pc[:, :, :2].shape) * mask[:, :, None]
+            features[:, :, 0] += np.random.normal(0, 1.0, mask.shape) * mask
+            mask_prev &= np.random.rand(*mask_prev.shape) >= 0.1
+            mask_prev &= np.random.rand(self.num_frames, 1) >= 0.1
+
+        raw_pc0 = raw_pc[1:]
+        raw_pc1 = raw_pc[:-1]
+        features0 = features[1:]
+        features1 = features[:-1]
+        curr_idx = np.array(self.frames[idx:idx + self.num_frames])
+        new_seq = idx == first
+        return raw_pc0, raw_pc1, features0, features1, mask[1:], mask_prev, gt[1:], curr_idx, self.clips[clip_idx], new_seq
+
+    def __len__(self):
+        return len(self.samples)
 
 
 def load_poses(oxts_path, seq):
