@@ -40,5 +40,5 @@ max_age: 20
 
 ## checkpoint
 load_checkpoint: False
-model_path: ''
+model_path: 'checkpoint/track4d_radar/models/model.last.t7'
 continue_model: False
